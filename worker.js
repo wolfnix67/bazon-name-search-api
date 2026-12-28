@@ -899,6 +899,10 @@ const handler = {
 
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*' } });
 
+    if (path.indexOf('/api/') === 0 && path !== '/api/ping' && !originAllowed(request)) {
+      return json({ ok: false, error: 'الطلب ده مش مسموح. الأداة شغالة من صفحتها الرسمية بس: https://wolfnix67.github.io/bazon-name-search/' }, 403);
+    }
+
     if (path === '/' || path === '/index.html') {
       return new Response(PAGE, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
     }
