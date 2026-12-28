@@ -6,7 +6,7 @@ const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type",
-  "Cache-Control": "public, s-maxage=604800, stale-while-revalidate=86400",
+  "Cache-Control": "public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400",
 };
 
 function json(body, status) {
@@ -97,6 +97,23 @@ function extract(html, base) {
   };
 }
 
+function ytThumb(page) {
+  const h = page.hostname.replace(/^www\./, "");
+  const isYt = h === "youtu.be" || h === "m.youtube.com" || /(^|\.)youtube\.com$/.test(h);
+  if (!isYt) return "";
+  let id = "";
+  if (h === "youtu.be") id = (page.pathname.split("/")[1] || "");
+  else {
+    id = page.searchParams.get("v") || "";
+    if (!id) {
+      const m = page.pathname.match(/^\/(?:shorts|embed|live|v)\/([\w-]{6,})/);
+      if (m) id = m[1];
+    }
+  }
+  id = id.replace(/[^\w-]/g, "");
+  return id ? "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg" : "";
+}
+
 export default async function (request) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
 
@@ -135,9 +152,10 @@ export default async function (request) {
     const buf = await r.arrayBuffer();
     const html = new TextDecoder("utf-8").decode(buf.slice(0, 400000));
     const out = extract(html, r.url || page.href);
+    if (!out.image) out.image = ytThumb(page);
     if (!out.favicon) out.favicon = fallbackFav;
     return json(out);
   } catch (e) {
-    return json({ url: page.href, title: "", image: "", favicon: fallbackFav, site: "", error: "fetch_failed" });
+    return json({ url: page.href, title: "", image: ytThumb(page), favicon: fallbackFav, site: "", error: "fetch_failed" });
   }
 }
