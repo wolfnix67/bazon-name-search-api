@@ -4,5 +4,5 @@ import { env, withPath } from "../lib/env.js";
 export const config = { runtime: "edge" };
 
 export default function (request) {
-  return handler(withPath(request, "/api/stream"), env());
+  return handler.fetch(withPath(request, "/api/stream"), env());
 }
