@@ -11,4 +11,4 @@ const env = new Proxy({}, {
   },
 });
 
-Deno.serve((request: Request) => handler(request, env));
+Deno.serve((request: Request) => handler.fetch(request, env));
