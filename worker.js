@@ -12,7 +12,7 @@
  *   GET  /api/health            → حالة المصادر (بدون أي مفاتيح)
  */
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const TZ = 'Africa/Cairo';
 
 /* ============================ 1) نصوص عربية ============================ */
@@ -46,6 +46,27 @@ function coreToken(t) {
 function tokenSet(s) {
   const out = new Set();
   for (const t of tokens(s)) { out.add(t); out.add(coreToken(t)); }
+  return out;
+}
+
+/** كلمات الحشو اللي بتتشال من الكلمات المفتاحية قبل البحث. */
+const KW_STOP = new Set(['في','من','على','الي','الى','عن','مع','او','و','ثم','ان','انه','هو','هي','هما','هذا','هذه','ذلك','التي','الذي','الذين','كل','اي','ايه','علي','عند','عندي','عند','بين','حتي','قد','كان','كانت','يكون','بس','برضو','كمان','ال','يا','الى','إلى','أن','إن','فى','إلى','علي','هذة','دي','ده','ب','ل','ف','بعد','قبل','جدا','اكتر','أكتر','زي','زى','مثل','نوع','حاجه','حاجة']);
+
+/** تقسيم الكلمات المفتاحية لكلمات مفيدة (بدون حشو)، بحد أقصى limit. */
+function kwTokens(raw, limit) {
+  const cap = limit || 4;
+  const out = [];
+  const seen = new Set();
+  for (const t0 of tokens(raw)) {
+    const t = coreToken(t0);
+    if (!t || t.length < 3) continue;
+    if (KW_STOP.has(t) || KW_STOP.has(t0)) continue;
+    if (/^\d+$/.test(t)) continue;
+    if (seen.has(t)) continue;
+    seen.add(t);
+    out.push(t);
+    if (out.length >= cap) break;
+  }
   return out;
 }
 /** هل كل مقاطع الاسم موجودة في النص؟ (مع تجاهل المسافات لمقارنة عبدالله/عبد الله) */
@@ -451,8 +472,9 @@ function planQueries(name, city, kw, phone) {
   const cleanKw = String(kw || '').replace(/\s+/g, ' ').trim().slice(0, 60);
   const phones = phoneVariants(phone);
   const scope = cleanCity || 'مصر';
+  const kwT = kwTokens(cleanKw, 3);
   const ar = cleanName
-    ? '"' + cleanName + '"' + (cleanKw ? ' ' + cleanKw : '') + (scope ? ' ' + scope : '')
+    ? '"' + cleanName + '"' + (kwT.length ? ' ' + kwT.join(' ') : '') + (scope ? ' ' + scope : '')
     : (phones.length ? '"' + phones[0] + '" مصر' : '');
   const latins = latinNameVariants(cleanName);
   const latinCity = cleanCity ? (latinVariantsFor(cleanCity)[0] || '') : '';
@@ -465,6 +487,7 @@ function planQueries(name, city, kw, phone) {
     arTokens: [...new Set(tokens(cleanName).map(coreToken))].filter((t) => t.length >= 2),
     latTokens: latins.length ? [...new Set(tokens(latins[0]))].filter((t) => t.length >= 2) : [],
     kw: cleanKw,
+    kwTokens: kwTokens(cleanKw, 4),
     phones,
     hasName: !!cleanName,
     cityTokens: [...new Set(tokens(cleanCity).map(coreToken))].filter((t) => t.length >= 2),
@@ -512,6 +535,8 @@ function makeFilter(plan) {
     if (!phraseOk && !phoneOk) return null;
 
     const cityMatch = cityNeed.length === 0 ? true : cityNeed.some((t) => t.length >= 4 && hay.includes(t));
+    const kwNeed = plan.kwTokens || [];
+    const kwMatch = kwNeed.length ? kwNeed.some((t) => hay.includes(t)) : false;
     return {
       title: oneLine(prettyTitle(raw.title, url), 150),
       snippet: oneLine(raw.snippet || '', 220),
@@ -519,7 +544,7 @@ function makeFilter(plan) {
       group: classify(url, raw.title),
       platform: (platformOf(url) || {}).label || '',
       source: sourceId,
-      cityMatch, hardCity
+      cityMatch, hardCity, kwMatch
     };
   };
 }
@@ -680,7 +705,7 @@ async function runSearch(env, params, emit) {
   const ordered = [];
   for (const g of GROUP_ORDER) {
     const inGroup = items.filter((i) => i.group === g);
-    inGroup.sort((a, b) => Number(b.cityMatch) - Number(a.cityMatch));
+    inGroup.sort((a, b) => (Number(b.kwMatch) - Number(a.kwMatch)) || (Number(b.cityMatch) - Number(a.cityMatch)));
     ordered.push(...inGroup);
   }
   const payload = {
@@ -695,6 +720,8 @@ async function runSearch(env, params, emit) {
     },
     cityFiltered: plan.cityTokens.length > 0 && !plan.cityIsCountry,
     cityMatches: ordered.filter((i) => i.cityMatch).length,
+    kwMatches: ordered.filter((i) => i.kwMatch).length,
+    kwTokens: plan.kwTokens || [],
     errors, sources: sourceStatus, ms: Date.now() - started
   };
   emit('done', payload);
@@ -753,6 +780,22 @@ function cacheKey(q, city, kw, phone) {
     '&k=' + encodeURIComponent(norm(kw)) + '&p=' + encodeURIComponent(String(phone || '').replace(/\D/g, ''));
 }
 
+/* بحث مع توسيع تلقائي: الأصل → بدون مدينة → بدون كلمات مفتاحية → الاسم بس */
+async function runSearchRelaxed(env, params, emit) {
+  const attempts = [{ p: params, why: null }];
+  if (params.city) attempts.push({ p: Object.assign({}, params, { city: '' }), why: 'city' });
+  if (params.kw) attempts.push({ p: Object.assign({}, params, { city: '', kw: '' }), why: 'kw' });
+  let last = null;
+  for (let i = 0; i < attempts.length; i++) {
+    const payload = await runSearch(env, attempts[i].p, i === 0 ? emit : () => {});
+    payload.relaxed = attempts[i].why;
+    if (attempts[i].why) payload.relaxedFrom = { city: params.city || '', kw: params.kw || '' };
+    last = payload;
+    if (payload.total > 0) return payload;
+  }
+  return last;
+}
+
 async function handleStream(url, env) {
   const q = (url.searchParams.get('q') || '').trim();
   const city = (url.searchParams.get('city') || '').trim();
@@ -778,7 +821,10 @@ async function handleStream(url, env) {
         for (const g of cached.groups) if (g.count) emit('batch', { source: 'cache', counts: cached.counts, total: cached.total, items: g.items });
         emit('done', Object.assign({}, cached, { cached: true }));
       } else {
-        const payload = await runSearch(env, { q, city, kw, phone }, emit);
+        const payload = await runSearchRelaxed(env, { q, city, kw, phone }, () => {});
+        emit('meta', { version: VERSION, provider: payload.provider, sources: SOURCES, cityFiltered: payload.cityFiltered, plan: { name: payload.query.name, city: payload.query.city, latin: payload.query.latin }, relaxed: payload.relaxed || null });
+        for (const g of payload.groups) if (g.count) emit('batch', { source: 'all', counts: payload.counts, total: payload.total, items: g.items });
+        emit('done', payload);
         await cachePut(key, payload);
       }
     } catch (e) {
@@ -801,7 +847,7 @@ async function handleJson(url, env) {
   const key = cacheKey(q, city, kw, phone);
   const cached = await cacheGet(key);
   if (cached) return json(Object.assign({}, cached, { cached: true }));
-  const payload = await runSearch(env, { q, city, kw, phone }, () => {});
+  const payload = await runSearchRelaxed(env, { q, city, kw, phone }, () => {});
   await cachePut(key, payload);
   return json(payload);
 }
