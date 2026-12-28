@@ -12,7 +12,7 @@
  *   GET  /api/health            → حالة المصادر (بدون أي مفاتيح)
  */
 
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const TZ = 'Africa/Cairo';
 
 /* ============================ 1) نصوص عربية ============================ */
@@ -233,13 +233,45 @@ const DIRECTORIES = [
 
 /* --- 4.1 محرك بحث (السلسلة: مفتاح موجود → استخدمه، وإلا DuckDuckGo) --- */
 
+/* ===== حماية: الأصول المسموح لها + حدود الحصة ===== */
+const ALLOWED_ORIGINS = ['https://wolfnix67.github.io', 'https://name-search.bazon-113.workers.dev'];
+
+/** هل الطلب جاي من صفحة الأداة؟ (المتصفح مش بيقدر يزوّر Origin) */
+function originAllowed(request) {
+  const origin = request.headers.get('origin');
+  if (origin) return ALLOWED_ORIGINS.indexOf(origin) !== -1;
+  const ref = request.headers.get('referer') || '';
+  if (ref) return ALLOWED_ORIGINS.some((o) => ref === o || ref.indexOf(o + '/') === 0);
+  return false;
+}
+
+/* حدود شهرية للمزودين المدفوعين (٨٠٪ من الحصة المجانية) */
+const PROVIDER_CAP = { tavily: 800, serpapi: 200, serper: 800, brave: 0 };
+const QUOTA = new Map();
+function monthStamp() { const d = new Date(); return d.getUTCFullYear() + '-' + (d.getUTCMonth() + 1); }
+function quotaState(id) {
+  const cap = Number(PROVIDER_CAP[id] || 0);
+  const rec = QUOTA.get(id);
+  const m = monthStamp();
+  if (!rec || rec.m !== m) return { used: 0, cap, ok: cap > 0, month: m };
+  return { used: rec.n, cap, ok: cap > 0 && rec.n < cap, month: m };
+}
+function quotaBump(id) {
+  const m = monthStamp();
+  const rec = QUOTA.get(id);
+  if (!rec || rec.m !== m) QUOTA.set(id, { m, n: 1 });
+  else rec.n++;
+}
+
 function providerOf(env) {
-  if (env.TAVILY_KEY) return 'tavily';
-  if (env.SERPAPI_KEY) return 'serpapi';
-  if (env.SERPER_KEY) return 'serper';
-  if (env.BRAVE_KEY) return 'brave';
+  const order = [];
+  if (env.TAVILY_KEY) order.push('tavily');
+  if (env.SERPAPI_KEY) order.push('serpapi');
+  if (env.SERPER_KEY) order.push('serper');
+  if (env.BRAVE_KEY) order.push('brave');
+  for (const id of order) { if (quotaState(id).ok) return id; }
   if (env.NO_SEARX !== '1') return 'searxng';
-  return 'ddg';
+  return order.length ? 'quota' : 'ddg';
 }
 
 // نسخ SearXNG عامة (ميتاسيرش JSON، بدون مفتاح). لو الأولى وقعت، بنجرّب اللي بعدها.
@@ -270,6 +302,8 @@ function quotaMessage(status, body) {
 }
 
 async function searchTavily(env, q) {
+  if (!quotaState('tavily').ok) throw new Error('الحد الشهري خلص');
+  quotaBump('tavily');
   const r = await fetchJson('https://api.tavily.com/search', {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: 'Bearer ' + env.TAVILY_KEY },
@@ -281,6 +315,8 @@ async function searchTavily(env, q) {
 }
 
 async function searchSerpApi(env, q) {
+  if (!quotaState('serpapi').ok) throw new Error('الحد الشهري خلص');
+  quotaBump('serpapi');
   const u = 'https://serpapi.com/search.json?engine=google&hl=ar&gl=eg&num=20&q=' + encodeURIComponent(q) + '&api_key=' + encodeURIComponent(env.SERPAPI_KEY);
   const r = await fetchJson(u, {}, 3400);
   if (r.data && r.data.error) throw new Error(/run out|plan|credit|limit/i.test(r.data.error) ? 'الحد المجاني خلص' : 'المصدر رفض الطلب');
@@ -293,6 +329,8 @@ async function searchSerpApi(env, q) {
 }
 
 async function searchSerper(env, q) {
+  if (!quotaState('serper').ok) throw new Error('الحد الشهري خلص');
+  quotaBump('serper');
   const r = await fetchJson('https://google.serper.dev/search', {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'X-API-KEY': env.SERPER_KEY },
@@ -304,6 +342,8 @@ async function searchSerper(env, q) {
 }
 
 async function searchBrave(env, q) {
+  if (!quotaState('brave').ok) throw new Error('الحد الشهري خلص');
+  quotaBump('brave');
   const u = 'https://api.search.brave.com/res/v1/web/search?q=' + encodeURIComponent(q) + '&count=20&country=EG&search_lang=ar&safesearch=moderate';
   const r = await fetchJson(u, { headers: { 'X-Subscription-Token': env.BRAVE_KEY, accept: 'application/json' } }, 3200);
   if (!r.ok || !r.data) throw new Error(quotaMessage(r.status, r.body));
@@ -732,8 +772,8 @@ async function runSearch(env, params, emit) {
 
 const RL = new Map();
 function rateLimited(ip, env) {
-  const max = Number(env.RATE_LIMIT_MAX || 25);
-  const win = Number(env.RATE_LIMIT_WINDOW_MIN || 10) * 60000;
+  const max = Number(env.RATE_LIMIT_MAX || 20);
+  const win = Number(env.RATE_LIMIT_WINDOW_MIN || 60) * 60000;
   const now = Date.now();
   const rec = RL.get(ip) || { n: 0, reset: now + win };
   if (now > rec.reset) { rec.n = 0; rec.reset = now + win; }
@@ -894,14 +934,22 @@ const handler = {
       return json({
         ok: true, version: VERSION, provider: providerOf(env),
         keys: { tavily: !!env.TAVILY_KEY, serpapi: !!env.SERPAPI_KEY, serper: !!env.SERPER_KEY, brave: !!env.BRAVE_KEY },
+        quota: { tavily: quotaState('tavily'), serpapi: quotaState('serpapi'), serper: quotaState('serper'), brave: quotaState('brave') },
         sources: SOURCES, time: new Date().toISOString()
       });
     }
 
     if (path === '/api/stream' || path === '/api/search') {
+      if (!originAllowed(request)) {
+        return json({ ok: false, error: 'الطلب ده مش مسموح. الأداة شغالة من صفحتها الرسمية بس: https://wolfnix67.github.io/bazon-name-search/' }, 403);
+      }
       const ip = request.headers.get('cf-connecting-ip') || request.headers.get('x-forwarded-for') || 'local';
       const wait = rateLimited(ip, env);
-      if (wait) return json({ ok: false, error: 'استنى ' + wait + ' دقيقة — عدد البحوث كتير في وقت قصير' }, 429);
+      if (wait) return json({ ok: false, error: 'وصلت للحد: ' + Number(env.RATE_LIMIT_MAX || 20) + ' بحث في الساعة. استنى ' + wait + ' دقيقة وجرّب تاني.', kind: 'rate' }, 429);
+      const prov = providerOf(env);
+      if (prov === 'quota') {
+        return json({ ok: false, error: 'حصة البحث الشهرية خلصت. جرّب تاني الشهر الجاي.', kind: 'quota' }, 429);
+      }
       return path === '/api/stream' ? handleStream(url, env) : handleJson(url, env);
     }
 
